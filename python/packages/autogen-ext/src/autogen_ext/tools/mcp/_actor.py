@@ -137,6 +137,28 @@ class McpSessionActor(ComponentBase[BaseModel], Component[McpSessionActorConfig]
         await self._actor_task
         self._active = False
 
+    def _drain_command_queue(self, error: BaseException | None = None) -> None:
+        """Fail every pending command and reset the command queue.
+
+        This must run on every exit path of the actor task, including crash
+        paths. Otherwise stale commands stay buffered in the queue and get
+        replayed by a later actor that reuses the same queue.
+        """
+        while True:
+            try:
+                pending_cmd = self._command_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            fut = pending_cmd.get("future")
+            if fut is not None and not fut.done():
+                if error is not None:
+                    fut.set_exception(error)
+                else:
+                    fut.set_exception(RuntimeError("MCP actor stopped before the command was processed."))
+        # Replace the queue so no buffered, unprocessed input can be replayed
+        # once a new actor task (re)connects.
+        self._command_queue = asyncio.Queue()
+
     async def _sampling_callback(
         self,
         context: RequestContext[ClientSession, Any],
@@ -241,15 +263,10 @@ class McpSessionActor(ComponentBase[BaseModel], Component[McpSessionActorConfig]
                         except Exception as e:
                             cmd["future"].set_exception(e)
         except Exception as e:
+            # Fail every buffered command so callers are not left hanging, then
+            # clear the buffer so a later reconnect cannot replay stale input.
             try:
-                while True:
-                    try:
-                        pending_cmd = self._command_queue.get_nowait()
-                    except asyncio.QueueEmpty:
-                        break
-                    fut = pending_cmd.get("future")
-                    if fut is not None and not fut.done():
-                        fut.set_exception(e)
+                self._drain_command_queue(error=e)
             except Exception:
                 # Best-effort draining only
                 pass
@@ -259,6 +276,12 @@ class McpSessionActor(ComponentBase[BaseModel], Component[McpSessionActorConfig]
             else:
                 logger.exception("Exception in MCP actor task")
         finally:
+            # Ensure the buffer is cleared on every exit path (including clean
+            # shutdown) before the actor becomes inactive.
+            try:
+                self._drain_command_queue()
+            except Exception:
+                pass
             self._active = False
             self._actor_task = None
 

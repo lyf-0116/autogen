@@ -35,7 +35,7 @@ from autogen_core.models import (
     LLMMessage,
     SystemMessage,
 )
-from autogen_core.tools import BaseTool, FunctionTool, StaticStreamWorkbench, ToolResult, Workbench
+from autogen_core.tools import BaseTool, FunctionTool, StaticStreamWorkbench, ToolResult, ToolSchema, Workbench
 from pydantic import BaseModel, Field
 from typing_extensions import Self
 
@@ -61,6 +61,7 @@ from ..utils import remove_images
 from ._base_chat_agent import BaseChatAgent
 
 event_logger = logging.getLogger(EVENT_LOGGER_NAME)
+logger = logging.getLogger(__name__)
 
 # Add type variables for more specific typing
 T = TypeVar("T", bound=BaseModel)
@@ -1085,7 +1086,22 @@ class AssistantAgent(BaseChatAgent, Component[AssistantAgentConfig]):
         all_messages = await model_context.get_messages()
         llm_messages = cls._get_compatible_context(model_client=model_client, messages=system_messages + all_messages)
 
-        tools = [tool for wb in workbench for tool in await wb.list_tools()] + handoff_tools
+        workbench_tools: List[ToolSchema] = []
+        for wb in workbench:
+            try:
+                workbench_tools.extend(await wb.list_tools())
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                # A disconnected or unhealthy workbench must not prevent the
+                # model from being called with the remaining healthy tools.
+                logger.warning(
+                    "Failed to list tools from workbench %s while building model request: %s",
+                    type(wb).__name__,
+                    e,
+                    exc_info=True,
+                )
+        tools: List[BaseTool[Any, Any] | ToolSchema] = [*workbench_tools, *handoff_tools]
 
         if model_client_stream:
             model_result: Optional[CreateResult] = None
@@ -1197,27 +1213,32 @@ class AssistantAgent(BaseChatAgent, Component[AssistantAgentConfig]):
                 function_calls: List[FunctionCall],
                 stream_queue: asyncio.Queue[BaseAgentEvent | BaseChatMessage | None],
             ) -> List[Tuple[FunctionCall, FunctionExecutionResult]]:
-                results = await asyncio.gather(
-                    *[
-                        cls._execute_tool_call(
-                            tool_call=call,
-                            workbench=workbench,
-                            handoff_tools=handoff_tools,
-                            agent_name=agent_name,
-                            cancellation_token=cancellation_token,
-                            stream=stream_queue,
-                        )
-                        for call in function_calls
-                    ]
-                )
-                # Signal the end of streaming by putting None in the queue.
-                stream_queue.put_nowait(None)
-                return results
+                try:
+                    results = await asyncio.gather(
+                        *[
+                            cls._execute_tool_call(
+                                tool_call=call,
+                                workbench=workbench,
+                                handoff_tools=handoff_tools,
+                                agent_name=agent_name,
+                                cancellation_token=cancellation_token,
+                                stream=stream_queue,
+                            )
+                            for call in function_calls
+                        ]
+                    )
+                    return results
+                finally:
+                    # Always signal the end of streaming so the consumer cannot hang,
+                    # even when one or more tool calls raise.
+                    stream_queue.put_nowait(None)
 
             task = asyncio.create_task(_execute_tool_calls(current_model_result.content, stream))
 
             while True:
-                event = await stream.get()
+                get_event_task = asyncio.create_task(stream.get())
+                cancellation_token.link_future(get_event_task)
+                event = await get_event_task
                 if event is None:
                     # End of streaming, break the loop.
                     break
@@ -1575,43 +1596,83 @@ class AssistantAgent(BaseChatAgent, Component[AssistantAgentConfig]):
 
         # Handle normal tool call using workbench.
         for wb in workbench:
-            tools = await wb.list_tools()
-            if any(t["name"] == tool_call.name for t in tools):
-                if isinstance(wb, StaticStreamWorkbench):
-                    tool_result: ToolResult | None = None
-                    async for event in wb.call_tool_stream(
-                        name=tool_call.name,
-                        arguments=arguments,
-                        cancellation_token=cancellation_token,
-                        call_id=tool_call.id,
-                    ):
-                        if isinstance(event, ToolResult):
-                            tool_result = event
-                        elif isinstance(event, BaseAgentEvent) or isinstance(event, BaseChatMessage):
-                            await stream.put(event)
-                        else:
-                            warnings.warn(
-                                f"Unexpected event type: {type(event)} in tool call streaming.",
-                                UserWarning,
-                                stacklevel=2,
-                            )
-                    assert isinstance(tool_result, ToolResult), "Tool result should not be None in streaming mode."
-                else:
-                    tool_result = await wb.call_tool(
-                        name=tool_call.name,
-                        arguments=arguments,
-                        cancellation_token=cancellation_token,
-                        call_id=tool_call.id,
-                    )
-                return (
-                    tool_call,
-                    FunctionExecutionResult(
-                        content=tool_result.to_text(),
-                        call_id=tool_call.id,
-                        is_error=tool_result.is_error,
-                        name=tool_call.name,
-                    ),
+            # Isolate failures from a single workbench (e.g. a disconnected MCP
+            # server) so a broken workbench cannot take down the whole tool
+            # execution round. Probe failures are logged and other workbenches
+            # are still given a chance to serve the call.
+            try:
+                tools = await wb.list_tools()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.warning(
+                    "Failed to list tools from workbench %s for tool call %s: %s",
+                    type(wb).__name__,
+                    tool_call.name,
+                    e,
+                    exc_info=True,
                 )
+                continue
+            if any(t["name"] == tool_call.name for t in tools):
+                try:
+                    if isinstance(wb, StaticStreamWorkbench):
+                        tool_result: ToolResult | None = None
+                        async for event in wb.call_tool_stream(
+                            name=tool_call.name,
+                            arguments=arguments,
+                            cancellation_token=cancellation_token,
+                            call_id=tool_call.id,
+                        ):
+                            if isinstance(event, ToolResult):
+                                tool_result = event
+                            elif isinstance(event, BaseAgentEvent) or isinstance(event, BaseChatMessage):
+                                await stream.put(event)
+                            else:
+                                warnings.warn(
+                                    f"Unexpected event type: {type(event)} in tool call streaming.",
+                                    UserWarning,
+                                    stacklevel=2,
+                                )
+                        assert isinstance(tool_result, ToolResult), "Tool result should not be None in streaming mode."
+                    else:
+                        tool_result = await wb.call_tool(
+                            name=tool_call.name,
+                            arguments=arguments,
+                            cancellation_token=cancellation_token,
+                            call_id=tool_call.id,
+                        )
+                    return (
+                        tool_call,
+                        FunctionExecutionResult(
+                            content=tool_result.to_text(),
+                            call_id=tool_call.id,
+                            is_error=tool_result.is_error,
+                            name=tool_call.name,
+                        ),
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    # The owning workbench failed while executing the call (for
+                    # example a dropped MCP connection). Surface it as an error
+                    # result so the model can react instead of the round hanging.
+                    logger.warning(
+                        "Tool call %s failed on workbench %s: %s",
+                        tool_call.name,
+                        type(wb).__name__,
+                        e,
+                        exc_info=True,
+                    )
+                    return (
+                        tool_call,
+                        FunctionExecutionResult(
+                            content=f"Error: tool '{tool_call.name}' failed on workbench "
+                            f"'{type(wb).__name__}': {e}",
+                            call_id=tool_call.id,
+                            is_error=True,
+                            name=tool_call.name,
+                        ),
+                    )
 
         return (
             tool_call,

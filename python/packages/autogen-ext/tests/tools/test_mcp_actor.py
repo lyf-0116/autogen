@@ -1250,3 +1250,85 @@ async def test_call_tool_command_queuing() -> None:
 
     # Restore original queue
     actor._command_queue = original_queue  # type: ignore[reportPrivateUsage]
+
+
+@pytest.mark.asyncio
+async def test_run_actor_clears_buffer_on_crash_and_does_not_replay() -> None:
+    """Stale commands buffered before a crash must not be replayed after reconnect.
+
+    The first session raises while the actor is running, so the actor crashes.
+    The command buffer must be reset (not just drained) so a subsequent
+    reconnection on the same actor starts from an empty queue.
+    """
+    actor = McpSessionActor(StdioServerParams(command="echo", args=["test"]))
+
+    # A command that is buffered before the crash.
+    stale_future: asyncio.Future[Any] = asyncio.Future()
+    await actor._command_queue.put(  # type: ignore[reportPrivateUsage]
+        {"type": "list_tools", "future": stale_future}
+    )
+
+    @asynccontextmanager
+    async def crashing_session(
+        server_params: Any,
+        sampling_callback: Any = None,
+        elicitation_callback: Any = None,
+        list_roots_callback: Any = None,
+    ) -> AsyncGenerator[MagicMock, None]:
+        mock_session = MagicMock()
+        # A dropped connection surfaces while initializing, which escapes the
+        # per-command handlers and crashes the whole actor task.
+        mock_session.initialize = AsyncMock(side_effect=ConnectionError("connection lost"))
+        mock_session.list_tools = MagicMock(side_effect=ConnectionError("connection lost"))
+        yield mock_session
+
+    with patch("autogen_ext.tools.mcp._actor.create_mcp_server_session", crashing_session):  # type: ignore[reportPrivateUsage]
+        actor._active = True  # type: ignore[reportPrivateUsage]
+        crashed_task = asyncio.create_task(actor._run_actor())  # type: ignore[reportPrivateUsage]
+        await asyncio.wait_for(crashed_task, timeout=2.0)
+
+    # The buffered command is failed and the buffer is cleared on the crash path.
+    assert stale_future.done()
+    assert stale_future.exception() is not None
+    assert actor._command_queue.empty()  # type: ignore[reportPrivateUsage]
+    assert not actor._active  # type: ignore[reportPrivateUsage]
+
+    # Reconnect with a healthy session. The stale command must not be replayed.
+    healthy_list_tools_result = mcp_types.ListToolsResult(tools=[])
+
+    @asynccontextmanager
+    async def healthy_session(
+        server_params: Any,
+        sampling_callback: Any = None,
+        elicitation_callback: Any = None,
+        list_roots_callback: Any = None,
+    ) -> AsyncGenerator[MagicMock, None]:
+        mock_session = MagicMock()
+        mock_session.initialize = AsyncMock(
+            return_value=mcp_types.InitializeResult(
+                protocolVersion="1.0",
+                capabilities=mcp_types.ServerCapabilities(),
+                serverInfo=mcp_types.Implementation(name="test", version="1.0"),
+            )
+        )
+        mock_session.list_tools = AsyncMock(return_value=healthy_list_tools_result)
+        yield mock_session
+
+    with patch("autogen_ext.tools.mcp._actor.create_mcp_server_session", healthy_session):  # type: ignore[reportPrivateUsage]
+        actor._active = True  # type: ignore[reportPrivateUsage]
+        healthy_task = asyncio.create_task(actor._run_actor())  # type: ignore[reportPrivateUsage]
+        await asyncio.sleep(0.05)
+
+        # A fresh command on the new, empty queue is served normally.
+        fresh_future = await actor.call("list_tools")
+        assert await fresh_future == healthy_list_tools_result
+
+        shutdown_future: asyncio.Future[Any] = asyncio.Future()
+        await actor._command_queue.put(  # type: ignore[reportPrivateUsage]
+            {"type": "shutdown", "future": shutdown_future}
+        )
+        await asyncio.wait_for(healthy_task, timeout=2.0)
+        assert shutdown_future.done()
+
+    # After a clean shutdown the buffer is reset again for the next lifecycle.
+    assert actor._command_queue.empty()  # type: ignore[reportPrivateUsage]

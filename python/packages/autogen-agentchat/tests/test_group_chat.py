@@ -3,6 +3,7 @@ import json
 import logging
 import tempfile
 from typing import Any, AsyncGenerator, Dict, List, Mapping, Sequence
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
@@ -50,7 +51,7 @@ from autogen_core.models import (
     RequestUsage,
     UserMessage,
 )
-from autogen_core.tools import FunctionTool
+from autogen_core.tools import FunctionTool, TextResultContent, ToolResult
 from autogen_ext.code_executors.local import LocalCommandLineCodeExecutor
 from autogen_ext.models.openai import OpenAIChatCompletionClient
 from autogen_ext.models.replay import ReplayChatCompletionClient
@@ -1944,3 +1945,121 @@ async def test_selector_group_chat_streaming(runtime: AgentRuntime | None) -> No
 
     # Content-based verification instead of index-based
     # Note: The streaming test verifies the streaming behavior, not the final result content
+
+
+def _tool_result(content: str, is_error: bool = False) -> ToolResult:
+    return ToolResult(name="ignored", result=[TextResultContent(content=content)], is_error=is_error)
+
+
+def _model_client_with_tool_calls(tool_calls: List[FunctionCall]) -> ReplayChatCompletionClient:
+    return ReplayChatCompletionClient(
+        [
+            CreateResult(
+                finish_reason="function_calls",
+                content=tool_calls,
+                usage=RequestUsage(prompt_tokens=0, completion_tokens=0),
+                cached=False,
+            ),
+        ],
+        model_info={
+            "family": "gpt-4.1-nano",
+            "function_calling": True,
+            "json_output": True,
+            "vision": True,
+            "structured_output": True,
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_assistant_agent_broken_workbench_call_tool_raises(runtime: AgentRuntime | None) -> None:
+    """A workbench whose ``call_tool`` raises must not hang the round.
+
+    The failure is converted into an ``is_error`` function result carrying the
+    original ``call_id`` instead of propagating and skipping the queue sentinel.
+    """
+    broken_workbench = MagicMock()
+    broken_workbench.list_tools = AsyncMock(return_value=[{"name": "flaky_tool", "description": "flaky"}])
+    broken_workbench.call_tool = AsyncMock(side_effect=ConnectionError("MCP connection lost"))
+
+    model_client = _model_client_with_tool_calls([FunctionCall(id="call-1", name="flaky_tool", arguments="{}")])
+    agent = AssistantAgent(
+        "tool_agent",
+        model_client=model_client,
+        workbench=[broken_workbench],
+        max_tool_iterations=1,
+    )
+    termination = MaxMessageTermination(2)
+    team = RoundRobinGroupChat([agent], termination_condition=termination, runtime=runtime)
+
+    result = await asyncio.wait_for(team.run(task="use the flaky tool"), timeout=10)
+
+    execution_events = [msg for msg in result.messages if isinstance(msg, ToolCallExecutionEvent)]
+    assert len(execution_events) == 1
+    function_result = execution_events[0].content[0]
+    assert function_result.is_error is True
+    assert function_result.call_id == "call-1"
+    assert function_result.name == "flaky_tool"
+    assert "MCP connection lost" in function_result.content
+
+
+@pytest.mark.asyncio
+async def test_assistant_agent_broken_workbench_list_tools_raises(runtime: AgentRuntime | None) -> None:
+    """A workbench whose ``list_tools`` probe raises must be isolated.
+
+    The round completes with an error result for the unmatched call rather than
+    the exception tearing down the whole ``gather`` and hanging the consumer.
+    """
+    broken_workbench = MagicMock()
+    broken_workbench.list_tools = AsyncMock(side_effect=ConnectionError("probe failed"))
+
+    model_client = _model_client_with_tool_calls([FunctionCall(id="call-2", name="missing_tool", arguments="{}")])
+    agent = AssistantAgent(
+        "tool_agent",
+        model_client=model_client,
+        workbench=[broken_workbench],
+        max_tool_iterations=1,
+    )
+    termination = MaxMessageTermination(2)
+    team = RoundRobinGroupChat([agent], termination_condition=termination, runtime=runtime)
+
+    result = await asyncio.wait_for(team.run(task="use a tool"), timeout=10)
+
+    execution_events = [msg for msg in result.messages if isinstance(msg, ToolCallExecutionEvent)]
+    assert len(execution_events) == 1
+    function_result = execution_events[0].content[0]
+    assert function_result.is_error is True
+    assert function_result.call_id == "call-2"
+    assert function_result.name == "missing_tool"
+    broken_workbench.call_tool.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_assistant_agent_broken_and_healthy_workbench(runtime: AgentRuntime | None) -> None:
+    """A broken workbench must not block calls served by a healthy workbench."""
+    broken_workbench = MagicMock()
+    broken_workbench.list_tools = AsyncMock(side_effect=ConnectionError("broken bench down"))
+
+    healthy_workbench = MagicMock()
+    healthy_workbench.list_tools = AsyncMock(return_value=[{"name": "healthy_tool", "description": "healthy"}])
+    healthy_workbench.call_tool = AsyncMock(return_value=_tool_result("healthy result"))
+
+    model_client = _model_client_with_tool_calls([FunctionCall(id="call-3", name="healthy_tool", arguments="{}")])
+    agent = AssistantAgent(
+        "tool_agent",
+        model_client=model_client,
+        workbench=[broken_workbench, healthy_workbench],
+        max_tool_iterations=1,
+    )
+    termination = MaxMessageTermination(2)
+    team = RoundRobinGroupChat([agent], termination_condition=termination, runtime=runtime)
+
+    result = await asyncio.wait_for(team.run(task="use the healthy tool"), timeout=10)
+
+    execution_events = [msg for msg in result.messages if isinstance(msg, ToolCallExecutionEvent)]
+    assert len(execution_events) == 1
+    function_result = execution_events[0].content[0]
+    assert function_result.is_error is False
+    assert function_result.call_id == "call-3"
+    assert function_result.content == "healthy result"
+    healthy_workbench.call_tool.assert_awaited_once()
